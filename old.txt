@@ -1,0 +1,407 @@
+// SAFE ARDUINO NANO
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <SoftwareSerial.h>
+
+#include "SSD1306Ascii.h"
+#include "SSD1306AsciiAvrI2c.h"
+
+// Configuration SoftwareSerial pour ESP-01
+SoftwareSerial espSerial(9, 10); // RX=D9, TX=D10
+
+// Définition des broches pour le joystick
+const int JOYSTICK_X_PIN = A0;  // Broche analogique pour l'axe X
+const int JOYSTICK_Y_PIN = A1;  // Broche analogique pour l'axe Y
+const int JOYSTICK_BUTTON_PIN = 2;  // Broche digitale pour le bouton (interruption INT0)
+
+// Définition des broches pour le buzzer
+const int BUZZER_PIN = 3;  // Broche PWM pour le buzzer
+
+// Note: ESP-01 Configuration minimale
+// - CH_PD -> 3.3V (obligatoire pour démarrer)
+// - RST, GPIO0, GPIO2 -> Non connectés (pull-up internes à 3.3V)
+// - RX <- D10 via diviseur: 10kΩ vers D10, puis 20kΩ (2×10kΩ série) vers GND
+// - TX -> D9 (direct, 3.3V lu comme HIGH par Arduino)
+
+// Configuration de l'écran OLED avec SSD1306Ascii
+#define I2C_ADDRESS 0x3C
+SSD1306AsciiAvrI2c oled;
+
+// Variables pour les interruptions
+volatile bool buttonPressed = false;
+volatile unsigned long lastInterruptTime = 0;
+const unsigned long DEBOUNCE_TIME = 200;  // Temps d'anti-rebond en ms
+
+// Variables pour l'interruption du joystick
+volatile bool joystickMoved = false;
+volatile int lastXValue = 505;  // Position idle détectée
+volatile int lastYValue = 511;  // Position idle détectée
+const int MOVEMENT_THRESHOLD = 30;  // Seuil de détection de mouvement (réduit)
+const int CENTER_X = 505;  // Centre X réel
+const int CENTER_Y = 511;  // Centre Y réel
+const int DEAD_ZONE = 20;  // Zone morte autour du centre
+
+// Variable pour l'état de l'écran OLED
+bool oledAvailable = false;
+
+ // Variables pour la communication avec l'ESP-01
+uint8_t currentCommand = 0;  // 0=IDLE, 1=AVANCER, 2=RECULER, 3=GAUCHE, 4=DROITE
+uint8_t lastSentCommand = 255;  // Pour éviter d'envoyer la même commande plusieurs fois
+unsigned long lastCommandTime = 0;
+const unsigned long COMMAND_DELAY = 500;  // Délai minimum entre les envois (ms)
+
+// Déclarations de fonctions
+void buttonISR();
+void playTone(int frequency, int duration);
+void updateDisplay(String direction, int xValue, int yValue, int deltaX, int deltaY, bool ledState);
+void displayIdleState();
+void sendCommandToESP01(uint8_t command);
+uint8_t getCommandFromJoystick(int xValue, int yValue);
+
+void setup() {
+  pinMode(A4, INPUT_PULLUP);
+  pinMode(A5, INPUT_PULLUP);
+  
+  // Initialisation du Serial natif pour le debug (9600 baud)
+  Serial.begin(9600);
+  
+  // Initialisation du SoftwareSerial pour l'ESP-01 (9600 baud)
+  espSerial.begin(9600);
+  
+  // Initialisation de la communication I2C
+  Wire.begin();
+  delay(100);
+  
+  // Test avec la bibliothèque SSD1306Ascii
+  Serial.println("Test avec SSD1306Ascii...");
+  
+  // Initialisation de l'écran
+  oled.begin(&Adafruit128x64, I2C_ADDRESS);
+  oled.setFont(Adafruit5x7);
+  oled.clear();
+  
+  // Test d'affichage
+  oled.set2X();
+  oled.println("Test OLED");
+  oled.set1X();
+  oled.println("SSD1306Ascii");
+  oled.println("Fonctionne !");
+  delay(2000);
+  
+  Serial.println("✅ OLED initialisé avec SSD1306Ascii !");
+  oledAvailable = true;
+  
+  // Configuration des broches
+  pinMode(LED_BUILTIN, OUTPUT);
+  pinMode(JOYSTICK_BUTTON_PIN, INPUT_PULLUP);
+  pinMode(BUZZER_PIN, OUTPUT);
+  
+  // L'ESP-01 démarre automatiquement (RST et EN sont à 3.3V)
+  Serial.println("Attente demarrage ESP-01...");
+  delay(2000);  // Laisser le temps à l'ESP-01 de démarrer
+  
+  // Initialisation de l'écran (seulement si disponible)
+  if (oledAvailable) {
+    oled.clear();
+    oled.set2X();
+    oled.println("Joystick");
+    oled.set1X();
+    oled.println("ESP-01 Link");
+    oled.println("Initialisation...");
+  }
+  
+  // Configuration de l'interruption sur la broche 2 (INT0)
+  attachInterrupt(digitalPinToInterrupt(JOYSTICK_BUTTON_PIN), buttonISR, FALLING);
+  
+  // Configuration du timer pour l'interruption du joystick (Timer1)
+  // Interruption toutes les 50ms pour vérifier le mouvement
+  cli(); // Désactiver les interruptions globales
+  TCCR1A = 0; // Reset Timer1
+  TCCR1B = 0; // Reset Timer1
+  TCNT1 = 0;  // Reset Timer1 counter
+  OCR1A = 3124; // 50ms à 16MHz avec prescaler 256: (16000000/256/50)-1 = 3124
+  TCCR1B |= (1 << WGM12); // Mode CTC
+  TCCR1B |= (1 << CS12);  // Prescaler 256
+  TIMSK1 |= (1 << OCIE1A); // Activer l'interruption Timer1
+  sei(); // Réactiver les interruptions globales
+  
+  // Message de démarrage
+  Serial.println("=== Controleur Joystick avec ESP-01 ===");
+  Serial.println("Branchements :");
+  Serial.println("- Joystick VRx -> A0");
+  Serial.println("- Joystick VRy -> A1");
+  Serial.println("- Joystick SW -> D2 (INT0)");
+  Serial.println("- Buzzer -> D3 (PWM)");
+  Serial.println("- OLED SDA -> A4, SCL -> A5");
+  Serial.println("ESP-01 :");
+  Serial.println("- RX <- D10 via DIVISEUR: 10k + (2x10k serie=20k) -> GND");
+  Serial.println("- TX -> D9 (direct OK)");
+  Serial.println("- CH_PD -> 3.3V (obligatoire)");
+  Serial.println("- RST, GPIO0, GPIO2 -> NC (pull-up internes)");
+  Serial.println("- VCC -> 3.3V (regulateur), GND -> GND");
+  Serial.println("========================================");
+  
+  // Son de démarrage
+  playTone(1000, 200);
+  delay(100);
+  playTone(1500, 200);
+}
+
+void loop() {
+  // Gestion de l'interruption du bouton
+  if (buttonPressed) {
+    Serial.println("🎯 BOUTON PRESSÉ ! Action spéciale activée (INTERRUPTION)");
+    
+    // Affichage sur l'écran
+    if (oledAvailable) {
+      oled.clear();
+      oled.set2X();
+      oled.println("BOUTON");
+      oled.set1X();
+      oled.println("PRESSÉ !");
+      oled.println("Action spéciale");
+      oled.println("activée");
+    }
+    
+    digitalWrite(LED_BUILTIN, HIGH);
+    playTone(2000, 300);  // Son aigu pour le bouton
+    delay(200);
+    digitalWrite(LED_BUILTIN, LOW);
+    delay(200);
+    buttonPressed = false;  // Reset du flag
+  }
+  
+  // Gestion de l'interruption du joystick
+  if (joystickMoved) {
+    // Lecture des valeurs actuelles
+    int xValue = analogRead(JOYSTICK_X_PIN);
+    int yValue = analogRead(JOYSTICK_Y_PIN);
+    
+    // Détection des directions avec zones mortes ajustées
+    String direction = "";
+    bool ledState = false;
+    
+    // Calcul des écarts par rapport au centre réel
+    int deltaX = xValue - CENTER_X;
+    int deltaY = yValue - CENTER_Y;
+    
+    // Vérification si on est dans la zone morte
+    if (abs(deltaX) < DEAD_ZONE && abs(deltaY) < DEAD_ZONE) {
+      direction = "CENTRE";
+      ledState = false;
+      currentCommand = 0; // IDLE
+    } else {
+      // Détection des directions avec seuils ajustés
+      if (abs(deltaX) > abs(deltaY)) {
+        // Mouvement principalement horizontal
+        if (deltaX > 0) {
+          direction = "DROITE";
+          currentCommand = 4; // DROITE
+        } else {
+          direction = "GAUCHE";
+          currentCommand = 3; // GAUCHE
+        }
+      } else {
+        // Mouvement principalement vertical
+        if (deltaY < 0) {
+          direction = "HAUT";
+          currentCommand = 1; // AVANCER
+        } else {
+          direction = "BAS";
+          currentCommand = 2; // RECULER
+        }
+      }
+      ledState = true;
+    }
+    
+    // Envoyer la commande à l'ESP-01 si elle a changé
+    if (currentCommand != lastSentCommand && millis() - lastCommandTime > COMMAND_DELAY) {
+      sendCommandToESP01(currentCommand);
+      lastSentCommand = currentCommand;
+      lastCommandTime = millis();
+    }
+    
+    // Contrôle de la LED
+    digitalWrite(LED_BUILTIN, ledState ? HIGH : LOW);
+    
+    // Sons selon la direction
+    if (direction == "DROITE") {
+      playTone(800, 100);
+    } else if (direction == "GAUCHE") {
+      playTone(600, 100);
+    } else if (direction == "HAUT") {
+      playTone(1000, 100);
+    } else if (direction == "BAS") {
+      playTone(400, 100);
+    }
+    
+    // Mise à jour de l'écran OLED (seulement si disponible)
+    if (oledAvailable) {
+      // Affichage spécial pour les mouvements
+      oled.clear();
+      oled.set2X();
+      oled.println("MOUVEMENT");
+      oled.set1X();
+      oled.print("Direction: ");
+      oled.println(direction);
+      oled.print("X: ");
+      oled.print(xValue);
+      oled.print(" (");
+      oled.print(deltaX);
+      oled.println(")");
+      oled.print("Y: ");
+      oled.print(yValue);
+      oled.print(" (");
+      oled.print(deltaY);
+      oled.println(")");
+      oled.print("LED: ");
+      oled.println(ledState ? "ON" : "OFF");
+    }
+    
+    // Affichage des actions
+    Serial.print("🕹 MOUVEMENT DÉTECTÉ ! Position: ");
+    Serial.print(direction);
+    Serial.print(" | X: ");
+    Serial.print(xValue);
+    Serial.print(" (Δ");
+    Serial.print(deltaX);
+    Serial.print(") | Y: ");
+    Serial.print(yValue);
+    Serial.print(" (Δ");
+    Serial.print(deltaY);
+    Serial.print(") | LED: ");
+    Serial.println(ledState ? "ALLUMÉE" : "ÉTEINTE");
+    
+    joystickMoved = false;  // Reset du flag
+  }
+  
+  // Affichage de l'état de repos si aucune action
+  if (!buttonPressed && !joystickMoved) {
+    static unsigned long lastIdleDisplay = 0;
+    if (millis() - lastIdleDisplay > 2000) {  // Mise à jour toutes les 2 secondes
+      displayIdleState();
+      lastIdleDisplay = millis();
+    }
+  }
+  
+  // Pas de delay() dans la boucle principale pour une meilleure réactivité
+}
+
+// Fonction d'interruption pour le bouton (ISR - Interrupt Service Routine)
+void buttonISR() {
+  unsigned long currentTime = millis();
+  
+  // Anti-rebond : vérifier si assez de temps s'est écoulé depuis la dernière interruption
+  if (currentTime - lastInterruptTime > DEBOUNCE_TIME) {
+    buttonPressed = true;
+    lastInterruptTime = currentTime;
+  }
+}
+
+// Fonction d'interruption du timer pour détecter les mouvements du joystick
+ISR(TIMER1_COMPA_vect) {
+  // Lecture des valeurs actuelles
+  int currentX = analogRead(JOYSTICK_X_PIN);
+  int currentY = analogRead(JOYSTICK_Y_PIN);
+  
+  // Calcul de la différence avec les dernières valeurs
+  int deltaX = abs(currentX - lastXValue);
+  int deltaY = abs(currentY - lastYValue);
+  
+  // Si le mouvement dépasse le seuil, déclencher l'interruption
+  if (deltaX > MOVEMENT_THRESHOLD || deltaY > MOVEMENT_THRESHOLD) {
+    joystickMoved = true;
+    lastXValue = currentX;
+    lastYValue = currentY;
+  }
+  
+  // Mise à jour progressive du centre si on détecte une nouvelle position idle
+  if (deltaX < 5 && deltaY < 5) {
+    // Si on est stable, ajuster légèrement le centre de référence
+    lastXValue = (lastXValue + currentX) / 2;
+    lastYValue = (lastYValue + currentY) / 2;
+  }
+}
+
+// Fonction pour jouer un son avec le buzzer
+void playTone(int frequency, int duration) {
+  tone(BUZZER_PIN, frequency, duration);
+}
+
+// Fonction pour afficher l'état de repos sur l'écran
+void displayIdleState() {
+  if (oledAvailable) {
+    oled.clear();
+    oled.set2X();
+    oled.println("JOYSTICK");
+    oled.set1X();
+    oled.println("Controller");
+    oled.println("En attente...");
+    oled.println("");
+    oled.println("Bougez le joystick");
+    oled.println("ou appuyez sur");
+    oled.println("le bouton");
+  }
+}
+
+// Fonction pour envoyer une commande à l'ESP-01
+void sendCommandToESP01(uint8_t command) {
+  String commandNames[] = {"IDLE", "AVANCER", "RECULER", "GAUCHE", "DROITE"};
+  
+  // Envoyer la commande via SoftwareSerial à l'ESP-01
+  // Format simple: juste le numéro de commande suivi d'un saut de ligne
+  espSerial.println(command);
+  
+  // Debug sur Serial Monitor
+  Serial.print("📡 Commande envoyee a l'ESP-01: ");
+  Serial.print(commandNames[command]);
+  Serial.print(" (");
+  Serial.print(command);
+  Serial.println(")");
+  
+  // Affichage sur l'écran OLED
+  if (oledAvailable) {
+    oled.clear();
+    oled.set2X();
+    oled.println("COMMANDE");
+    oled.set1X();
+    oled.print("Envoyee: ");
+    oled.println(commandNames[command]);
+    oled.print("Code: ");
+    oled.println(command);
+    oled.println("");
+    oled.println("-> ESP-01");
+  }
+  
+  // Son de confirmation
+  playTone(1200, 150);
+}
+
+// Fonction pour obtenir la commande à partir des valeurs du joystick
+uint8_t getCommandFromJoystick(int xValue, int yValue) {
+  int deltaX = xValue - CENTER_X;
+  int deltaY = yValue - CENTER_Y;
+  
+  // Vérification si on est dans la zone morte
+  if (abs(deltaX) < DEAD_ZONE && abs(deltaY) < DEAD_ZONE) {
+    return 0; // IDLE
+  }
+  
+  // Détection des directions
+  if (abs(deltaX) > abs(deltaY)) {
+    // Mouvement principalement horizontal
+    if (deltaX > 0) {
+      return 4; // DROITE
+    } else {
+      return 3; // GAUCHE
+    }
+  } else {
+    // Mouvement principalement vertical
+    if (deltaY < 0) {
+      return 1; // AVANCER
+    } else {
+      return 2; // RECULER
+    }
+  }
+}
